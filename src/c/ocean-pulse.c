@@ -39,6 +39,12 @@
 #define WAVE_SPEED_MS   20   // ~50fps timer
 #define WAVE_FRAMES     20   // frames per wave phase → 400ms per phase
 #define APPEAR_FRAMES   10   // frames for new-time appear → 200ms
+#define CRAB_SPEED_MS   70   // crab animation tick rate
+#define CRAB_SIZE       12   // crab sprite width/height footprint
+#define CRAB_OFFSCREEN  14   // spawn/despawn margin outside screen
+#define GULL_SPEED_MS   90   // seagull animation tick rate
+#define GULL_WING       7    // seagull wing span per side
+#define GULL_OFFSCREEN  16   // spawn/despawn margin outside screen
 #define DIGIT_SCALE     4    // glyph scale: 5*4=20px wide, 7*4=28px tall
 #define TIME_Y          120  // top of time digits on sand
 #define WAVE_MAX_Y      (TIME_Y + 7 * DIGIT_SCALE + 14)  // wave stops here (~14px below digits)
@@ -61,14 +67,52 @@ static int isin(int x, int period, int amplitude) {
 static Window    *s_window;
 static Layer     *s_canvas_layer;
 static AppTimer  *s_wave_timer;
+static AppTimer  *s_crab_timer;
+static AppTimer  *s_gull_timer;
 static int        s_wave_frame   = -1;   // -1 = idle, 0..WAVE_FRAMES-1 = animating
 static bool       s_wave_reveal  = false; // false=wash, true=recede
 static bool       s_wave_appear  = false; // true=appear (grow-in) phase
 static bool       s_is_night    = true; // true between 20:00 and 05:59
+static bool       s_crab_active = false;
+static bool       s_crab_spawn_ltr = true; // toggle starting direction each trigger
+static bool       s_crab_pending = false;  // run crab after the current wave completes
+static bool       s_crab_use_long_gap = false; // alternates 5 then 10 minute gaps
+static int8_t     s_crab_dir = 1;      // +1 left→right, -1 right→left
+static int16_t    s_crab_x = -CRAB_OFFSCREEN;
+static int16_t    s_crab_base_y = TIME_Y + 34;
+static int16_t    s_crab_y = TIME_Y + 34;
+static uint16_t   s_crab_frame = 0;
+static uint8_t    s_crab_pause_ticks = 0;
+static uint8_t    s_crab_countdown = 5;
+static bool       s_gull_active = false;
+static bool       s_gull_spawn_ltr = false;
+static bool       s_gull_pending = false;
+static bool       s_gull_use_long_gap = false; // alternates 6 then 9 minute gaps
+static int8_t     s_gull_dir = -1;
+static int16_t    s_gull_x = -GULL_OFFSCREEN;
+static int16_t    s_gull_base_y = 32;
+static int16_t    s_gull_y = 32;
+static uint16_t   s_gull_frame = 0;
+static uint8_t    s_gull_countdown = 3;
 static char       s_time_buf[6]  = "00:00";
 static char       s_new_time[6]  = "00:00";
 // Pseudo-random sand noise table (static to save stack)
 static uint8_t    s_noise[144];
+
+static void crab_timer_callback(void *context);
+static void start_crab_run(void);
+static void gull_timer_callback(void *context);
+static void start_gull_fly(void);
+
+static void set_next_crab_gap(void) {
+  s_crab_use_long_gap = !s_crab_use_long_gap;
+  s_crab_countdown = s_crab_use_long_gap ? 10 : 5;
+}
+
+static void set_next_gull_gap(void) {
+  s_gull_use_long_gap = !s_gull_use_long_gap;
+  s_gull_countdown = s_gull_use_long_gap ? 9 : 6;
+}
 
 // ── 5×7 pixel font for digits 0-9 and colon ─────────────────────────────────
 // Each digit is 5 columns × 7 rows, packed as 7 bytes (one per row, 5 LSBs used)
@@ -178,6 +222,23 @@ static void draw_sky(GContext *ctx, GRect bounds) {
     graphics_context_set_fill_color(ctx, COL_SUN);
     graphics_fill_circle(ctx, GPoint(SUN_X, SUN_Y), SUN_R);
   }
+}
+
+static void draw_seagull(GContext *ctx, GRect bounds) {
+  if (!s_gull_active) return;
+  if (s_gull_x < -GULL_OFFSCREEN || s_gull_x > bounds.size.w + GULL_OFFSCREEN) return;
+
+  int x = s_gull_x;
+  int y = s_gull_y;
+  int flap = isin((int)s_gull_frame * 2, 20, 2);
+  int wing_tip_y = y - 1 - flap;
+  int wing_span = GULL_WING;
+  GColor c = s_is_night ? GColorFromRGB(188, 196, 206) : GColorFromRGB(248, 252, 255);
+
+  graphics_context_set_stroke_color(ctx, c);
+  graphics_draw_line(ctx, GPoint(x - wing_span, wing_tip_y), GPoint(x, y));
+  graphics_draw_line(ctx, GPoint(x, y), GPoint(x + wing_span, wing_tip_y));
+  graphics_draw_pixel(ctx, GPoint(x, y + 1));
 }
 
 // Draw the sandy beach from start_y to bottom with full per-pixel noise texture.
@@ -349,11 +410,52 @@ static void draw_wave_frame(GContext *ctx, int frame, GRect bounds) {
   }
 }
 
+// Draw a tiny animated crab sprite that runs across the beach.
+static void draw_crab(GContext *ctx, GRect bounds) {
+  if (!s_crab_active) return;
+
+  if (s_crab_x < -CRAB_SIZE || s_crab_x > bounds.size.w + CRAB_SIZE) return;
+
+  int x = s_crab_x;
+  int y = s_crab_y;
+  bool step = ((s_crab_frame >> 1) & 1) != 0;
+
+  GColor shell = s_is_night ? GColorFromRGB(128, 78, 54) : GColorFromRGB(220, 88, 56);
+  GColor shell_dark = s_is_night ? GColorFromRGB(88, 51, 34) : GColorFromRGB(160, 58, 34);
+  GColor eye = s_is_night ? GColorFromRGB(210, 210, 220) : GColorWhite;
+
+  // Legs
+  graphics_context_set_stroke_color(ctx, shell_dark);
+  for (int i = 0; i < 3; i++) {
+    int leg_y = y - 1 + i * 2;
+    int k = step ? ((i & 1) ? 1 : -1) : ((i & 1) ? -1 : 1);
+    graphics_draw_line(ctx, GPoint(x - 2, leg_y), GPoint(x - 6, leg_y + k));
+    graphics_draw_line(ctx, GPoint(x + 2, leg_y), GPoint(x + 6, leg_y - k));
+  }
+
+  // Claws (lead with movement direction)
+  int fx = x + s_crab_dir * 5;
+  graphics_draw_line(ctx, GPoint(fx, y - 1), GPoint(fx + s_crab_dir * 3, y - 4));
+  graphics_draw_line(ctx, GPoint(fx, y + 1), GPoint(fx + s_crab_dir * 3, y + 4));
+
+  // Body
+  graphics_context_set_fill_color(ctx, shell_dark);
+  graphics_fill_circle(ctx, GPoint(x, y + 1), 4);
+  graphics_context_set_fill_color(ctx, shell);
+  graphics_fill_rect(ctx, GRect(x - 4, y - 2, 9, 5), 2, GCornersAll);
+
+  // Eyes
+  graphics_context_set_stroke_color(ctx, eye);
+  graphics_draw_pixel(ctx, GPoint(x - 1, y - 3));
+  graphics_draw_pixel(ctx, GPoint(x + 1, y - 3));
+}
+
 // ── Canvas draw callback ──────────────────────────────────────────────────────
 static void canvas_update_proc(Layer *layer, GContext *ctx) {
   GRect bounds = layer_get_bounds(layer);
 
   draw_sky(ctx, bounds);
+  draw_seagull(ctx, bounds);
   draw_horizon_water(ctx, bounds);
 
   if (s_wave_frame < 0) {
@@ -386,6 +488,8 @@ static void canvas_update_proc(Layer *layer, GContext *ctx) {
     draw_sand(ctx, bounds, sand_start);
     draw_wave_frame(ctx, recede_frame, bounds);
   }
+
+  draw_crab(ctx, bounds);
 }
 
 // ── Timer callback (animation tick) ──────────────────────────────────────────
@@ -409,6 +513,10 @@ static void wave_timer_callback(void *context) {
       s_wave_frame = -1;
       s_wave_appear = false;
       s_wave_timer = NULL;
+      if (s_crab_pending) {
+        s_crab_pending = false;
+        start_crab_run();
+      }
       layer_mark_dirty(s_canvas_layer);
       return;
     }
@@ -416,6 +524,156 @@ static void wave_timer_callback(void *context) {
 
   layer_mark_dirty(s_canvas_layer);
   s_wave_timer = app_timer_register(WAVE_SPEED_MS, wave_timer_callback, NULL);
+}
+
+static void crab_timer_callback(void *context) {
+  if (!s_crab_active) {
+    s_crab_timer = NULL;
+    return;
+  }
+
+  GRect bounds = layer_get_bounds(s_canvas_layer);
+  s_crab_frame++;
+  int step = 2;
+
+  // Short pauses and bursts make the scuttle feel less robotic.
+  if (s_crab_pause_ticks > 0) {
+    s_crab_pause_ticks--;
+    step = 0;
+  } else {
+    if ((s_crab_frame % 23) == 0) {
+      s_crab_pause_ticks = 2;
+      step = 0;
+    } else {
+      if ((s_crab_frame % 6) == 0) step += 1;
+      if ((s_crab_frame % 17) == 0) step += 1;
+      if ((s_crab_frame % 37) == 0) step += 2;
+    }
+  }
+
+  s_crab_x += s_crab_dir * step;
+
+  int lane_min = SAND_TOP + 8;
+  int lane_max = bounds.size.h - 10;
+  if ((s_crab_frame % 8) == 0) {
+    int drift = (int)(s_noise[(s_crab_frame + (uint16_t)(s_crab_x & 0x7F)) % 144] % 3) - 1;
+    s_crab_base_y += drift;
+    if (s_crab_base_y < lane_min) s_crab_base_y = lane_min;
+    if (s_crab_base_y > lane_max) s_crab_base_y = lane_max;
+  }
+
+  int sway = isin((int)s_crab_frame * 3 + (s_crab_dir > 0 ? 0 : 13), 52, 2);
+  s_crab_y = s_crab_base_y + sway;
+  if (s_crab_y < lane_min) s_crab_y = lane_min;
+  if (s_crab_y > lane_max) s_crab_y = lane_max;
+
+  bool off_right = s_crab_dir > 0 && s_crab_x > bounds.size.w + CRAB_OFFSCREEN;
+  bool off_left = s_crab_dir < 0 && s_crab_x < -CRAB_OFFSCREEN;
+  if (off_right || off_left) {
+    s_crab_active = false;
+    s_crab_timer = NULL;
+    layer_mark_dirty(s_canvas_layer);
+    return;
+  }
+
+  layer_mark_dirty(s_canvas_layer);
+  s_crab_timer = app_timer_register(CRAB_SPEED_MS, crab_timer_callback, NULL);
+}
+
+static void gull_timer_callback(void *context) {
+  if (!s_gull_active) {
+    s_gull_timer = NULL;
+    return;
+  }
+
+  GRect bounds = layer_get_bounds(s_canvas_layer);
+  s_gull_frame++;
+
+  int step = 2;
+  if ((s_gull_frame % 7) == 0) step += 1;
+  s_gull_x += s_gull_dir * step;
+
+  int sky_min = 14;
+  int sky_max = HORIZON_Y - 14;
+  int drift = isin((int)s_gull_frame * 3 + (s_gull_dir > 0 ? 7 : 19), 58, 4);
+  s_gull_y = s_gull_base_y + drift;
+  if (s_gull_y < sky_min) s_gull_y = sky_min;
+  if (s_gull_y > sky_max) s_gull_y = sky_max;
+
+  bool off_right = s_gull_dir > 0 && s_gull_x > bounds.size.w + GULL_OFFSCREEN;
+  bool off_left = s_gull_dir < 0 && s_gull_x < -GULL_OFFSCREEN;
+  if (off_right || off_left) {
+    s_gull_active = false;
+    s_gull_timer = NULL;
+    if (s_gull_pending) {
+      s_gull_pending = false;
+      start_gull_fly();
+      return;
+    }
+    layer_mark_dirty(s_canvas_layer);
+    return;
+  }
+
+  layer_mark_dirty(s_canvas_layer);
+  s_gull_timer = app_timer_register(GULL_SPEED_MS, gull_timer_callback, NULL);
+}
+
+static void start_crab_run(void) {
+  if (!s_canvas_layer) return;
+
+  if (s_crab_timer) {
+    app_timer_cancel(s_crab_timer);
+    s_crab_timer = NULL;
+  }
+
+  GRect bounds = layer_get_bounds(s_canvas_layer);
+  s_crab_frame = 0;
+  s_crab_active = true;
+
+  s_crab_dir = s_crab_spawn_ltr ? 1 : -1;
+  s_crab_spawn_ltr = !s_crab_spawn_ltr;
+
+  s_crab_x = (s_crab_dir > 0) ? -CRAB_OFFSCREEN : bounds.size.w + CRAB_OFFSCREEN;
+
+  int crab_lane = TIME_Y + 34;
+  int max_lane = bounds.size.h - 10;
+  if (crab_lane > max_lane) crab_lane = max_lane;
+  if (crab_lane < SAND_TOP + 8) crab_lane = SAND_TOP + 8;
+  s_crab_base_y = crab_lane;
+  s_crab_y = crab_lane;
+  s_crab_pause_ticks = 0;
+
+  layer_mark_dirty(s_canvas_layer);
+  s_crab_timer = app_timer_register(CRAB_SPEED_MS, crab_timer_callback, NULL);
+}
+
+static void start_gull_fly(void) {
+  if (!s_canvas_layer) return;
+
+  if (s_gull_timer) {
+    app_timer_cancel(s_gull_timer);
+    s_gull_timer = NULL;
+  }
+
+  GRect bounds = layer_get_bounds(s_canvas_layer);
+  s_gull_frame = 0;
+  s_gull_active = true;
+
+  s_gull_dir = s_gull_spawn_ltr ? 1 : -1;
+  s_gull_spawn_ltr = !s_gull_spawn_ltr;
+
+  s_gull_x = (s_gull_dir > 0) ? -GULL_OFFSCREEN : bounds.size.w + GULL_OFFSCREEN;
+
+  int sky_min = 14;
+  int sky_max = HORIZON_Y - 14;
+  if (sky_max < sky_min) sky_max = sky_min;
+  int range = sky_max - sky_min + 1;
+  int lane = sky_min + (s_noise[(s_gull_frame + (uint16_t)bounds.size.w) % 144] % range);
+  s_gull_base_y = lane;
+  s_gull_y = lane;
+
+  layer_mark_dirty(s_canvas_layer);
+  s_gull_timer = app_timer_register(GULL_SPEED_MS, gull_timer_callback, NULL);
 }
 
 // ── Time tick handler ─────────────────────────────────────────────────────────
@@ -438,6 +696,27 @@ static void tick_handler(struct tm *tick_time, TimeUnits units_changed) {
   s_wave_frame = 0;
   s_wave_reveal = false;
   s_wave_appear = false;
+
+  if (s_crab_countdown > 0) {
+    s_crab_countdown--;
+  }
+  if (s_crab_countdown == 0) {
+    s_crab_pending = true;
+    set_next_crab_gap();
+  }
+
+  if (s_gull_countdown > 0) {
+    s_gull_countdown--;
+  }
+  if (s_gull_countdown == 0) {
+    if (s_gull_active) {
+      s_gull_pending = true;
+    } else {
+      start_gull_fly();
+    }
+    set_next_gull_gap();
+  }
+
   s_wave_timer = app_timer_register(WAVE_SPEED_MS, wave_timer_callback, NULL);
 }
 
@@ -461,6 +740,14 @@ static void prv_window_unload(Window *window) {
   if (s_wave_timer) {
     app_timer_cancel(s_wave_timer);
     s_wave_timer = NULL;
+  }
+  if (s_crab_timer) {
+    app_timer_cancel(s_crab_timer);
+    s_crab_timer = NULL;
+  }
+  if (s_gull_timer) {
+    app_timer_cancel(s_gull_timer);
+    s_gull_timer = NULL;
   }
   layer_destroy(s_canvas_layer);
 }
