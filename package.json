@@ -13,8 +13,8 @@
     "targetPlatforms": [
       "basalt",
       "chalk",
-      "diorite",
-      "emery"
+      "emery",
+      "gabbro"
     ],
     "watchapp": {
       "watchface": true

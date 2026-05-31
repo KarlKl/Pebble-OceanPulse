@@ -13,6 +13,19 @@
 #define COL_GROOVE      GColorFromRGB(120,  90,  40)   // carved letter groove
 #define COL_GROOVE_SHAD GColorFromRGB( 80,  55,  20)   // groove shadow
 #define COL_FOAM        GColorFromRGB(220, 240, 255)   // wave foam/white
+
+// ── Night-mode palette ───────────────────────────────────────────────────────
+#define COL_NSKY_TOP    GColorFromRGB(  0,   0,  85)   // night sky (flat)
+#define COL_NWATER_LIGHT GColorFromRGB(12,  55, 100)   // moonlit wave crest
+#define COL_NWATER_MID  GColorFromRGB(  8,  35,  70)   // night wave body
+#define COL_NWATER_DARK GColorFromRGB(  4,  18,  45)   // night wave trough
+#define COL_NSAND_LIGHT GColorFromRGB(115, 105,  85)   // moonlit sand
+#define COL_NSAND_MID   GColorFromRGB( 85,  78,  62)   // night sand
+#define COL_NSAND_DARK  GColorFromRGB( 60,  55,  42)   // night wet sand
+#define COL_NGROOVE     GColorFromRGB( 38,  30,  20)   // night groove
+#define COL_NGROOVE_SHAD GColorFromRGB(22,  17,  10)   // night groove shadow
+#define COL_MOON        GColorFromRGB(228, 232, 238)   // moon disc
+
 #define COL_SUN         GColorFromRGB(255, 220,  40)   // sun disc
 #define COL_SUN_GLOW    GColorFromRGB(255, 180,  20)   // sun outer ring
 #define COL_SUN_RAY     GColorFromRGB(255, 200,  60)   // sun rays
@@ -29,6 +42,7 @@
 #define APPEAR_FRAMES   14   // frames for new-time appear animation
 #define DIGIT_SCALE     4    // glyph scale: 5*4=20px wide, 7*4=28px tall
 #define TIME_Y          120  // top of time digits on sand
+#define WAVE_MAX_Y      (TIME_Y + 7 * DIGIT_SCALE + 14)  // wave stops here (~14px below digits)
 
 // ── State ────────────────────────────────────────────────────────────────────
 static Window    *s_window;
@@ -37,6 +51,7 @@ static AppTimer  *s_wave_timer;
 static int        s_wave_frame   = -1;   // -1 = idle, 0..WAVE_FRAMES-1 = animating
 static bool       s_wave_reveal  = false; // false=wash, true=recede
 static bool       s_wave_appear  = false; // true=appear (grow-in) phase
+static bool       s_is_night    = true; // true between 20:00 and 05:59
 static char       s_time_buf[6]  = "00:00";
 static char       s_new_time[6]  = "00:00";
 // Pseudo-random sand noise table (static to save stack)
@@ -87,46 +102,82 @@ static void build_noise_table(void) {
 // Return a sand colour with subtle variation based on (x, y)
 static GColor sand_colour(int x, int y) {
   uint8_t n = s_noise[(x + y * 7) % 144] & 0x1F; // 0-31
+  if (s_is_night) {
+    if (n < 8)       return COL_NSAND_DARK;
+    else if (n < 22) return COL_NSAND_MID;
+    else             return COL_NSAND_LIGHT;
+  }
   if (n < 8)       return COL_SAND_DARK;
   else if (n < 22) return COL_SAND_MID;
   else             return COL_SAND_LIGHT;
 }
 
-// Draw the sky with a 3-band gradient + sun
+// Draw the sky with a 3-band gradient + sun (day) or stars + crescent moon (night)
 static void draw_sky(GContext *ctx, GRect bounds) {
-  int third = HORIZON_Y / 3;
-  for (int y = 0; y < HORIZON_Y; y++) {
-    GColor c = (y < third)       ? COL_SKY_TOP :
-               (y < third * 2)  ? GColorFromRGB(80, 160, 215) :
-                                   COL_SKY_BOT;
-    graphics_context_set_stroke_color(ctx, c);
-    graphics_draw_line(ctx, GPoint(0, y), GPoint(bounds.size.w - 1, y));
-  }
+  if (s_is_night) {
+    // Flat dark sky
+    graphics_context_set_fill_color(ctx, COL_NSKY_TOP);
+    graphics_fill_rect(ctx, GRect(0, 0, bounds.size.w, HORIZON_Y), 0, GCornerNone);
 
-  // Sun rays (8 directions)
-  int ray_dirs[8][2] = {
-    {0,-1},{1,-1},{1,0},{1,1},{0,1},{-1,1},{-1,0},{-1,-1}
-  };
-  graphics_context_set_stroke_color(ctx, COL_SUN_RAY);
-  for (int d = 0; d < 8; d++) {
-    int dx = ray_dirs[d][0];
-    int dy = ray_dirs[d][1];
-    // ray starts just outside disc, extends SUN_RAY_LEN pixels
-    int gap = 2;
-    for (int i = 0; i <= SUN_RAY_LEN; i++) {
-      int px = SUN_X + dx * (SUN_R + gap + i);
-      int py = SUN_Y + dy * (SUN_R + gap + i);
-      if (px >= 0 && px < bounds.size.w && py >= 0 && py < HORIZON_Y) {
-        graphics_draw_pixel(ctx, GPoint(px, py));
+    // Stars — generated procedurally so they fill any display width/shape
+    for (int gy = 0; gy < HORIZON_Y - 6; gy += 9) {
+      for (int gx = 0; gx < bounds.size.w; gx += 13) {
+        uint8_t n = s_noise[(gx / 13 + gy / 9 * 17) % 144];
+        if (n > 205) {  // ~20% chance
+          // Jitter position within the cell using noise
+          int jx = gx + (int)(s_noise[(gx + gy * 3) % 144] % 10) - 1;
+          int jy = gy + (int)(s_noise[(gx * 2 + gy) % 144] % 7) - 1;
+          if (jx >= 0 && jx < bounds.size.w && jy >= 0 && jy < HORIZON_Y) {
+            GColor sc = (n > 235)
+                        ? GColorFromRGB(255, 255, 255)
+                        : GColorFromRGB(160, 185, 210);
+            graphics_context_set_stroke_color(ctx, sc);
+            graphics_draw_pixel(ctx, GPoint(jx, jy));
+          }
+        }
       }
     }
-  }
 
-  // Sun disc (filled circle)
-  graphics_context_set_fill_color(ctx, COL_SUN_GLOW);
-  graphics_fill_circle(ctx, GPoint(SUN_X, SUN_Y), SUN_R + 1);
-  graphics_context_set_fill_color(ctx, COL_SUN);
-  graphics_fill_circle(ctx, GPoint(SUN_X, SUN_Y), SUN_R);
+    // Crescent moon: full disc then overdraw offset circle with sky colour
+    graphics_context_set_fill_color(ctx, COL_MOON);
+    graphics_fill_circle(ctx, GPoint(SUN_X, SUN_Y), SUN_R);
+    graphics_context_set_fill_color(ctx, COL_NSKY_TOP);
+    graphics_fill_circle(ctx, GPoint(SUN_X + 5, SUN_Y - 2), SUN_R - 1);
+
+  } else {
+    // Day: 3-band blue gradient
+    int third = HORIZON_Y / 3;
+    for (int y = 0; y < HORIZON_Y; y++) {
+      GColor c = (y < third)      ? COL_SKY_TOP :
+                 (y < third * 2) ? GColorFromRGB(80, 160, 215) : COL_SKY_BOT;
+      graphics_context_set_stroke_color(ctx, c);
+      graphics_draw_line(ctx, GPoint(0, y), GPoint(bounds.size.w - 1, y));
+    }
+
+    // Sun rays (8 directions)
+    int ray_dirs[8][2] = {
+      {0,-1},{1,-1},{1,0},{1,1},{0,1},{-1,1},{-1,0},{-1,-1}
+    };
+    graphics_context_set_stroke_color(ctx, COL_SUN_RAY);
+    for (int d = 0; d < 8; d++) {
+      int dx = ray_dirs[d][0];
+      int dy = ray_dirs[d][1];
+      int gap = 2;
+      for (int i = 0; i <= SUN_RAY_LEN; i++) {
+        int px = SUN_X + dx * (SUN_R + gap + i);
+        int py = SUN_Y + dy * (SUN_R + gap + i);
+        if (px >= 0 && px < bounds.size.w && py >= 0 && py < HORIZON_Y) {
+          graphics_draw_pixel(ctx, GPoint(px, py));
+        }
+      }
+    }
+
+    // Sun disc
+    graphics_context_set_fill_color(ctx, COL_SUN_GLOW);
+    graphics_fill_circle(ctx, GPoint(SUN_X, SUN_Y), SUN_R + 1);
+    graphics_context_set_fill_color(ctx, COL_SUN);
+    graphics_fill_circle(ctx, GPoint(SUN_X, SUN_Y), SUN_R);
+  }
 }
 
 // Draw the sandy beach from SAND_TOP to bottom
@@ -136,7 +187,7 @@ static void draw_sand(GContext *ctx, GRect bounds) {
       // Beach gets slightly darker closer to the water (wet sand)
       int depth = y - SAND_TOP;
       if (depth < 6) {
-        graphics_context_set_stroke_color(ctx, COL_SAND_DARK);
+        graphics_context_set_stroke_color(ctx, s_is_night ? COL_NSAND_DARK : COL_SAND_DARK);
       } else {
         graphics_context_set_stroke_color(ctx, sand_colour(x, y));
       }
@@ -148,7 +199,9 @@ static void draw_sand(GContext *ctx, GRect bounds) {
 // Draw a thin horizon water band
 static void draw_horizon_water(GContext *ctx, GRect bounds) {
   for (int y = HORIZON_Y; y < SAND_TOP; y++) {
-    GColor c = (y < HORIZON_Y + 4) ? COL_WATER_MID : COL_WATER_DARK;
+    GColor c = s_is_night
+      ? ((y < HORIZON_Y + 4) ? COL_NWATER_MID  : COL_NWATER_DARK)
+      : ((y < HORIZON_Y + 4) ? COL_WATER_MID   : COL_WATER_DARK);
     graphics_context_set_stroke_color(ctx, c);
     graphics_draw_line(ctx, GPoint(0, y), GPoint(bounds.size.w - 1, y));
   }
@@ -167,12 +220,12 @@ static void draw_glyph(GContext *ctx, int glyph_idx, int ox, int oy, int scale, 
       bool filled = (rows[row] >> (4 - col)) & 1;
       if (filled) {
         // Inner groove (darkest)
-        graphics_context_set_fill_color(ctx, COL_GROOVE_SHAD);
+        graphics_context_set_fill_color(ctx, s_is_night ? COL_NGROOVE_SHAD : COL_GROOVE_SHAD);
         graphics_fill_rect(ctx,
           GRect(ox + col * scale + 1, py + 1, scale - 1, scale - 1),
           0, GCornerNone);
         // Groove highlight edge (lighter groove colour gives depth illusion)
-        graphics_context_set_fill_color(ctx, COL_GROOVE);
+        graphics_context_set_fill_color(ctx, s_is_night ? COL_NGROOVE : COL_GROOVE);
         graphics_fill_rect(ctx,
           GRect(ox + col * scale, py, scale - 1, scale - 1),
           0, GCornerNone);
@@ -221,26 +274,28 @@ static void draw_time_string(GContext *ctx, const char *time_str, int scale, GRe
 static void draw_wave_frame(GContext *ctx, int frame, GRect bounds) {
   int W = bounds.size.w;
   int H = bounds.size.h;
-  int sand_height = H - SAND_TOP;
+  int wave_travel = WAVE_MAX_Y - SAND_TOP;
 
-  // Wave-front y: starts above sand, ends below screen
-  int wave_y = SAND_TOP + (frame * (sand_height + 30)) / (WAVE_FRAMES - 1) - 15;
+  // Wave-front y: sweeps from just above SAND_TOP down to WAVE_MAX_Y
+  int wave_y = SAND_TOP + (frame * (wave_travel + 20)) / (WAVE_FRAMES - 1) - 10;
+  if (wave_y > WAVE_MAX_Y) wave_y = WAVE_MAX_Y;
 
   // Fill water from SAND_TOP down to wave_y (horizontal lines = fast)
-  for (int y = SAND_TOP; y < wave_y && y < H; y++) {
+  for (int y = SAND_TOP; y < wave_y && y <= WAVE_MAX_Y; y++) {
     int depth = y - SAND_TOP;
-    GColor wc = (depth < 5)  ? COL_WATER_LIGHT :
-                (depth < 18) ? COL_WATER_MID : COL_WATER_DARK;
+    GColor wc = s_is_night
+      ? ((depth < 5)  ? COL_NWATER_LIGHT : (depth < 18) ? COL_NWATER_MID : COL_NWATER_DARK)
+      : ((depth < 5)  ? COL_WATER_LIGHT  : (depth < 18) ? COL_WATER_MID  : COL_WATER_DARK);
     graphics_context_set_stroke_color(ctx, wc);
     graphics_draw_line(ctx, GPoint(0, y), GPoint(W - 1, y));
   }
 
   // Foam crest: horizontal band at wave_y with gentle horizontal ripple
-  if (wave_y >= SAND_TOP && wave_y < H) {
+  if (wave_y >= SAND_TOP && wave_y <= WAVE_MAX_Y) {
     for (int x = 0; x < W; x++) {
       int ripple = (int)(2.0f * sinf((float)x / 9.0f));
       int foam_y = wave_y + ripple;
-      if (foam_y >= SAND_TOP && foam_y < H) {
+      if (foam_y >= SAND_TOP && foam_y <= WAVE_MAX_Y) {
         graphics_context_set_stroke_color(ctx, COL_FOAM);
         graphics_draw_pixel(ctx, GPoint(x, foam_y));
         if (foam_y + 1 < H) {
@@ -316,7 +371,12 @@ static void wave_timer_callback(void *context) {
 }
 
 // ── Time tick handler ─────────────────────────────────────────────────────────
+static void update_night_mode(int hour) {
+  s_is_night = true;//(hour >= 20 || hour < 6);
+}
+
 static void tick_handler(struct tm *tick_time, TimeUnits units_changed) {
+  update_night_mode(tick_time->tm_hour);
   clock_copy_time_string(s_new_time, sizeof(s_new_time));
 
   // Cancel any running animation and restart
@@ -342,6 +402,7 @@ static void prv_window_load(Window *window) {
   // Initialise time display with current time
   time_t now = time(NULL);
   struct tm *t = localtime(&now);
+  update_night_mode(t->tm_hour);
   strftime(s_time_buf, sizeof(s_time_buf), clock_is_24h_style() ? "%H:%M" : "%I:%M", t);
 }
 
