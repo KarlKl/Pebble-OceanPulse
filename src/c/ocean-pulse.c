@@ -1,0 +1,379 @@
+#include <pebble.h>
+#include <math.h>
+
+// ── Colour palette ──────────────────────────────────────────────────────────
+#define COL_SKY_TOP     GColorFromRGB(100, 180, 230)   // light blue sky
+#define COL_SKY_BOT     GColorFromRGB( 60, 140, 200)   // deeper blue near horizon
+#define COL_WATER_LIGHT GColorFromRGB( 60, 160, 220)   // wave crest
+#define COL_WATER_MID   GColorFromRGB( 30, 110, 180)   // wave body
+#define COL_WATER_DARK  GColorFromRGB( 10,  70, 140)   // wave trough
+#define COL_SAND_LIGHT  GColorFromRGB(240, 210, 140)   // dry sand highlights
+#define COL_SAND_MID    GColorFromRGB(210, 175, 105)   // main sand
+#define COL_SAND_DARK   GColorFromRGB(175, 138,  75)   // wet/shaded sand
+#define COL_GROOVE      GColorFromRGB(120,  90,  40)   // carved letter groove
+#define COL_GROOVE_SHAD GColorFromRGB( 80,  55,  20)   // groove shadow
+#define COL_FOAM        GColorFromRGB(220, 240, 255)   // wave foam/white
+#define COL_SUN         GColorFromRGB(255, 220,  40)   // sun disc
+#define COL_SUN_GLOW    GColorFromRGB(255, 180,  20)   // sun outer ring
+#define COL_SUN_RAY     GColorFromRGB(255, 200,  60)   // sun rays
+#define SUN_X           108  // sun centre x
+#define SUN_Y           18   // sun centre y
+#define SUN_R           10   // sun disc radius
+#define SUN_RAY_LEN     5    // ray length beyond disc
+
+// ── Layout constants ─────────────────────────────────────────────────────────
+#define HORIZON_Y       80   // horizon lower = bigger sky
+#define SAND_TOP        (HORIZON_Y + 6)
+#define WAVE_SPEED_MS   25   // faster animation (~40fps)
+#define WAVE_FRAMES     28   // frames per wave phase
+#define APPEAR_FRAMES   14   // frames for new-time appear animation
+#define DIGIT_SCALE     4    // glyph scale: 5*4=20px wide, 7*4=28px tall
+#define TIME_Y          120  // top of time digits on sand
+
+// ── State ────────────────────────────────────────────────────────────────────
+static Window    *s_window;
+static Layer     *s_canvas_layer;
+static AppTimer  *s_wave_timer;
+static int        s_wave_frame   = -1;   // -1 = idle, 0..WAVE_FRAMES-1 = animating
+static bool       s_wave_reveal  = false; // false=wash, true=recede
+static bool       s_wave_appear  = false; // true=appear (grow-in) phase
+static char       s_time_buf[6]  = "00:00";
+static char       s_new_time[6]  = "00:00";
+// Pseudo-random sand noise table (static to save stack)
+static uint8_t    s_noise[144];
+
+// ── 5×7 pixel font for digits 0-9 and colon ─────────────────────────────────
+// Each digit is 5 columns × 7 rows, packed as 7 bytes (one per row, 5 LSBs used)
+static const uint8_t FONT_5x7[11][7] = {
+  // 0
+  { 0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110 },
+  // 1
+  { 0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110 },
+  // 2
+  { 0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111 },
+  // 3
+  { 0b11111, 0b00010, 0b00100, 0b00110, 0b00001, 0b10001, 0b01110 },
+  // 4
+  { 0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010 },
+  // 5
+  { 0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110 },
+  // 6
+  { 0b00110, 0b01000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110 },
+  // 7
+  { 0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000 },
+  // 8
+  { 0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110 },
+  // 9
+  { 0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100 },
+  // colon (index 10)
+  { 0b00000, 0b00100, 0b00100, 0b00000, 0b00100, 0b00100, 0b00000 },
+};
+
+// ── Helpers ───────────────────────────────────────────────────────────────────
+
+// Simple LCG noise (deterministic, not crypto)
+static uint8_t lcg_rand(uint8_t seed) {
+  return (uint8_t)(seed * 109 + 37);
+}
+
+static void build_noise_table(void) {
+  uint8_t v = 42;
+  for (int i = 0; i < 144; i++) {
+    v = lcg_rand(v);
+    s_noise[i] = v;
+  }
+}
+
+// Return a sand colour with subtle variation based on (x, y)
+static GColor sand_colour(int x, int y) {
+  uint8_t n = s_noise[(x + y * 7) % 144] & 0x1F; // 0-31
+  if (n < 8)       return COL_SAND_DARK;
+  else if (n < 22) return COL_SAND_MID;
+  else             return COL_SAND_LIGHT;
+}
+
+// Draw the sky with a 3-band gradient + sun
+static void draw_sky(GContext *ctx, GRect bounds) {
+  int third = HORIZON_Y / 3;
+  for (int y = 0; y < HORIZON_Y; y++) {
+    GColor c = (y < third)       ? COL_SKY_TOP :
+               (y < third * 2)  ? GColorFromRGB(80, 160, 215) :
+                                   COL_SKY_BOT;
+    graphics_context_set_stroke_color(ctx, c);
+    graphics_draw_line(ctx, GPoint(0, y), GPoint(bounds.size.w - 1, y));
+  }
+
+  // Sun rays (8 directions)
+  int ray_dirs[8][2] = {
+    {0,-1},{1,-1},{1,0},{1,1},{0,1},{-1,1},{-1,0},{-1,-1}
+  };
+  graphics_context_set_stroke_color(ctx, COL_SUN_RAY);
+  for (int d = 0; d < 8; d++) {
+    int dx = ray_dirs[d][0];
+    int dy = ray_dirs[d][1];
+    // ray starts just outside disc, extends SUN_RAY_LEN pixels
+    int gap = 2;
+    for (int i = 0; i <= SUN_RAY_LEN; i++) {
+      int px = SUN_X + dx * (SUN_R + gap + i);
+      int py = SUN_Y + dy * (SUN_R + gap + i);
+      if (px >= 0 && px < bounds.size.w && py >= 0 && py < HORIZON_Y) {
+        graphics_draw_pixel(ctx, GPoint(px, py));
+      }
+    }
+  }
+
+  // Sun disc (filled circle)
+  graphics_context_set_fill_color(ctx, COL_SUN_GLOW);
+  graphics_fill_circle(ctx, GPoint(SUN_X, SUN_Y), SUN_R + 1);
+  graphics_context_set_fill_color(ctx, COL_SUN);
+  graphics_fill_circle(ctx, GPoint(SUN_X, SUN_Y), SUN_R);
+}
+
+// Draw the sandy beach from SAND_TOP to bottom
+static void draw_sand(GContext *ctx, GRect bounds) {
+  for (int y = SAND_TOP; y < bounds.size.h; y++) {
+    for (int x = 0; x < bounds.size.w; x++) {
+      // Beach gets slightly darker closer to the water (wet sand)
+      int depth = y - SAND_TOP;
+      if (depth < 6) {
+        graphics_context_set_stroke_color(ctx, COL_SAND_DARK);
+      } else {
+        graphics_context_set_stroke_color(ctx, sand_colour(x, y));
+      }
+      graphics_draw_pixel(ctx, GPoint(x, y));
+    }
+  }
+}
+
+// Draw a thin horizon water band
+static void draw_horizon_water(GContext *ctx, GRect bounds) {
+  for (int y = HORIZON_Y; y < SAND_TOP; y++) {
+    GColor c = (y < HORIZON_Y + 4) ? COL_WATER_MID : COL_WATER_DARK;
+    graphics_context_set_stroke_color(ctx, c);
+    graphics_draw_line(ctx, GPoint(0, y), GPoint(bounds.size.w - 1, y));
+  }
+}
+
+// ── Digit rendering ───────────────────────────────────────────────────────────
+// Draw a single digit/colon carved into the sand at pixel position (ox, oy).
+// scale=1 → 5×7; scale=2 → 10×14; scale=3 → 15×21 etc.
+// clip_y: skip rows whose top pixel y >= clip_y (used for appear animation)
+static void draw_glyph(GContext *ctx, int glyph_idx, int ox, int oy, int scale, int clip_y) {
+  const uint8_t *rows = FONT_5x7[glyph_idx];
+  for (int row = 0; row < 7; row++) {
+    int py = oy + row * scale;
+    if (py >= clip_y) continue;
+    for (int col = 0; col < 5; col++) {
+      bool filled = (rows[row] >> (4 - col)) & 1;
+      if (filled) {
+        // Inner groove (darkest)
+        graphics_context_set_fill_color(ctx, COL_GROOVE_SHAD);
+        graphics_fill_rect(ctx,
+          GRect(ox + col * scale + 1, py + 1, scale - 1, scale - 1),
+          0, GCornerNone);
+        // Groove highlight edge (lighter groove colour gives depth illusion)
+        graphics_context_set_fill_color(ctx, COL_GROOVE);
+        graphics_fill_rect(ctx,
+          GRect(ox + col * scale, py, scale - 1, scale - 1),
+          0, GCornerNone);
+      }
+    }
+  }
+}
+
+// Total pixel width of "HH:MM" at given scale
+static int time_string_width(int scale) {
+  return 4 * (5 * scale + 2) + (3 * scale + 2); // 4 digits + colon
+}
+
+// Draw time string centred horizontally on the sand.
+// clip_y: only draw glyph pixel rows where row_top_y < clip_y (INT32_MAX = draw all).
+static void draw_time_string(GContext *ctx, const char *time_str, int scale, GRect bounds, int clip_y) {
+  int total_w = time_string_width(scale);
+  int x = (bounds.size.w - total_w) / 2;
+  int y = TIME_Y;
+  int digit_step = 5 * scale + 2;
+  int colon_step = 3 * scale + 2;
+
+  for (int i = 0; time_str[i] != '\0'; i++) {
+    char ch = time_str[i];
+    int glyph_idx;
+    if (ch >= '0' && ch <= '9') {
+      glyph_idx = ch - '0';
+    } else if (ch == ':') {
+      glyph_idx = 10;
+    } else {
+      x += digit_step;
+      continue;
+    }
+    draw_glyph(ctx, glyph_idx, x, y, scale, clip_y);
+    if (ch == ':') {
+      x += colon_step;
+    } else {
+      x += digit_step;
+    }
+  }
+}
+
+// ── Wave animation ────────────────────────────────────────────────────────────
+// Wave sweeps top→down from the horizon toward the viewer.
+// frame 0: front just above SAND_TOP; frame WAVE_FRAMES-1: front past bottom.
+static void draw_wave_frame(GContext *ctx, int frame, GRect bounds) {
+  int W = bounds.size.w;
+  int H = bounds.size.h;
+  int sand_height = H - SAND_TOP;
+
+  // Wave-front y: starts above sand, ends below screen
+  int wave_y = SAND_TOP + (frame * (sand_height + 30)) / (WAVE_FRAMES - 1) - 15;
+
+  // Fill water from SAND_TOP down to wave_y (horizontal lines = fast)
+  for (int y = SAND_TOP; y < wave_y && y < H; y++) {
+    int depth = y - SAND_TOP;
+    GColor wc = (depth < 5)  ? COL_WATER_LIGHT :
+                (depth < 18) ? COL_WATER_MID : COL_WATER_DARK;
+    graphics_context_set_stroke_color(ctx, wc);
+    graphics_draw_line(ctx, GPoint(0, y), GPoint(W - 1, y));
+  }
+
+  // Foam crest: horizontal band at wave_y with gentle horizontal ripple
+  if (wave_y >= SAND_TOP && wave_y < H) {
+    for (int x = 0; x < W; x++) {
+      int ripple = (int)(2.0f * sinf((float)x / 9.0f));
+      int foam_y = wave_y + ripple;
+      if (foam_y >= SAND_TOP && foam_y < H) {
+        graphics_context_set_stroke_color(ctx, COL_FOAM);
+        graphics_draw_pixel(ctx, GPoint(x, foam_y));
+        if (foam_y + 1 < H) {
+          graphics_context_set_stroke_color(ctx, COL_WATER_LIGHT);
+          graphics_draw_pixel(ctx, GPoint(x, foam_y + 1));
+        }
+      }
+    }
+  }
+}
+
+// ── Canvas draw callback ──────────────────────────────────────────────────────
+static void canvas_update_proc(Layer *layer, GContext *ctx) {
+  GRect bounds = layer_get_bounds(layer);
+
+  draw_sky(ctx, bounds);
+  draw_horizon_water(ctx, bounds);
+
+  if (s_wave_frame < 0) {
+    // ── Idle: sand + current time fully visible ──
+    draw_sand(ctx, bounds);
+    draw_time_string(ctx, s_time_buf, DIGIT_SCALE, bounds, bounds.size.h);
+
+  } else if (s_wave_appear) {
+    // ── Phase 3: wave gone, new time grows in row by row ──
+    draw_sand(ctx, bounds);
+    int digit_h = 7 * DIGIT_SCALE;
+    int clip_y = TIME_Y + (s_wave_frame * (digit_h + 4)) / APPEAR_FRAMES;
+    draw_time_string(ctx, s_time_buf, DIGIT_SCALE, bounds, clip_y);
+
+  } else if (!s_wave_reveal) {
+    // ── Phase 1: wave sweeps down over old time ──
+    draw_sand(ctx, bounds);
+    draw_time_string(ctx, s_time_buf, DIGIT_SCALE, bounds, bounds.size.h);
+    draw_wave_frame(ctx, s_wave_frame, bounds);
+
+  } else {
+    // ── Phase 2: wave recedes upward, clean sand (no time yet) ──
+    draw_sand(ctx, bounds);
+    int recede_frame = WAVE_FRAMES - 1 - s_wave_frame;
+    draw_wave_frame(ctx, recede_frame, bounds);
+  }
+}
+
+// ── Timer callback (animation tick) ──────────────────────────────────────────
+static void wave_timer_callback(void *context) {
+  s_wave_frame++;
+
+  int max_frames = s_wave_appear ? APPEAR_FRAMES : WAVE_FRAMES;
+  if (s_wave_frame >= max_frames) {
+    if (!s_wave_reveal && !s_wave_appear) {
+      // Phase 1 done → recede; commit new time so sand under receding wave is correct
+      s_wave_reveal = true;
+      s_wave_frame = 0;
+      strncpy(s_time_buf, s_new_time, sizeof(s_time_buf));
+    } else if (s_wave_reveal && !s_wave_appear) {
+      // Phase 2 done → appear
+      s_wave_reveal = false;
+      s_wave_appear = true;
+      s_wave_frame = 0;
+    } else {
+      // Phase 3 done → idle
+      s_wave_frame = -1;
+      s_wave_appear = false;
+      s_wave_timer = NULL;
+      layer_mark_dirty(s_canvas_layer);
+      return;
+    }
+  }
+
+  layer_mark_dirty(s_canvas_layer);
+  s_wave_timer = app_timer_register(WAVE_SPEED_MS, wave_timer_callback, NULL);
+}
+
+// ── Time tick handler ─────────────────────────────────────────────────────────
+static void tick_handler(struct tm *tick_time, TimeUnits units_changed) {
+  clock_copy_time_string(s_new_time, sizeof(s_new_time));
+
+  // Cancel any running animation and restart
+  if (s_wave_timer) {
+    app_timer_cancel(s_wave_timer);
+    s_wave_timer = NULL;
+  }
+  s_wave_frame = 0;
+  s_wave_reveal = false;
+  s_wave_appear = false;
+  s_wave_timer = app_timer_register(WAVE_SPEED_MS, wave_timer_callback, NULL);
+}
+
+// ── Window lifecycle ──────────────────────────────────────────────────────────
+static void prv_window_load(Window *window) {
+  Layer *window_layer = window_get_root_layer(window);
+  GRect bounds = layer_get_bounds(window_layer);
+
+  s_canvas_layer = layer_create(bounds);
+  layer_set_update_proc(s_canvas_layer, canvas_update_proc);
+  layer_add_child(window_layer, s_canvas_layer);
+
+  // Initialise time display with current time
+  time_t now = time(NULL);
+  struct tm *t = localtime(&now);
+  strftime(s_time_buf, sizeof(s_time_buf), clock_is_24h_style() ? "%H:%M" : "%I:%M", t);
+}
+
+static void prv_window_unload(Window *window) {
+  if (s_wave_timer) {
+    app_timer_cancel(s_wave_timer);
+    s_wave_timer = NULL;
+  }
+  layer_destroy(s_canvas_layer);
+}
+
+static void prv_init(void) {
+  build_noise_table();
+
+  s_window = window_create();
+  window_set_window_handlers(s_window, (WindowHandlers) {
+    .load = prv_window_load,
+    .unload = prv_window_unload,
+  });
+  tick_timer_service_subscribe(MINUTE_UNIT, tick_handler);
+
+  const bool animated = true;
+  window_stack_push(s_window, animated);
+}
+
+static void prv_deinit(void) {
+  tick_timer_service_unsubscribe();
+  window_destroy(s_window);
+}
+
+int main(void) {
+  prv_init();
+  app_event_loop();
+  prv_deinit();
+}
