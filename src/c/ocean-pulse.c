@@ -1,5 +1,4 @@
 #include <pebble.h>
-#include <math.h>
 
 // ── Colour palette ──────────────────────────────────────────────────────────
 #define COL_SKY_TOP     GColorFromRGB(100, 180, 230)   // light blue sky
@@ -37,12 +36,26 @@
 // ── Layout constants ─────────────────────────────────────────────────────────
 #define HORIZON_Y       80   // horizon lower = bigger sky
 #define SAND_TOP        (HORIZON_Y + 6)
-#define WAVE_SPEED_MS   25   // faster animation (~40fps)
-#define WAVE_FRAMES     28   // frames per wave phase
-#define APPEAR_FRAMES   14   // frames for new-time appear animation
+#define WAVE_SPEED_MS   20   // ~50fps timer
+#define WAVE_FRAMES     20   // frames per wave phase → 400ms per phase
+#define APPEAR_FRAMES   10   // frames for new-time appear → 200ms
 #define DIGIT_SCALE     4    // glyph scale: 5*4=20px wide, 7*4=28px tall
 #define TIME_Y          120  // top of time digits on sand
 #define WAVE_MAX_Y      (TIME_Y + 7 * DIGIT_SCALE + 14)  // wave stops here (~14px below digits)
+
+// ── Sine lookup table (replaces sinf — avoids software-float stack depth) ────
+// 32 entries covering 0..360°, values are sin()*64 as int8_t (-64..64)
+static const int8_t SIN64[32] = {
+   0,  13,  25,  37,  45,  50,  57,  60,
+  64,  60,  57,  50,  45,  37,  25,  13,
+   0, -13, -25, -37, -45, -50, -57, -60,
+ -64, -60, -57, -50, -45, -37, -25, -13
+};
+// Returns approx sin(x * 2π/period) * amplitude using the table
+static int isin(int x, int period, int amplitude) {
+  int idx = ((x * 32) / period) & 31;
+  return (SIN64[idx] * amplitude) / 64;
+}
 
 // ── State ────────────────────────────────────────────────────────────────────
 static Window    *s_window;
@@ -99,19 +112,6 @@ static void build_noise_table(void) {
   }
 }
 
-// Return a sand colour with subtle variation based on (x, y)
-static GColor sand_colour(int x, int y) {
-  uint8_t n = s_noise[(x + y * 7) % 144] & 0x1F; // 0-31
-  if (s_is_night) {
-    if (n < 8)       return COL_NSAND_DARK;
-    else if (n < 22) return COL_NSAND_MID;
-    else             return COL_NSAND_LIGHT;
-  }
-  if (n < 8)       return COL_SAND_DARK;
-  else if (n < 22) return COL_SAND_MID;
-  else             return COL_SAND_LIGHT;
-}
-
 // Draw the sky with a 3-band gradient + sun (day) or stars + crescent moon (night)
 static void draw_sky(GContext *ctx, GRect bounds) {
   if (s_is_night) {
@@ -155,7 +155,7 @@ static void draw_sky(GContext *ctx, GRect bounds) {
     }
 
     // Sun rays (8 directions)
-    int ray_dirs[8][2] = {
+    static const int ray_dirs[8][2] = {
       {0,-1},{1,-1},{1,0},{1,1},{0,1},{-1,1},{-1,0},{-1,-1}
     };
     graphics_context_set_stroke_color(ctx, COL_SUN_RAY);
@@ -180,17 +180,24 @@ static void draw_sky(GContext *ctx, GRect bounds) {
   }
 }
 
-// Draw the sandy beach from SAND_TOP to bottom
-static void draw_sand(GContext *ctx, GRect bounds) {
-  for (int y = SAND_TOP; y < bounds.size.h; y++) {
+// Draw the sandy beach from start_y to bottom with full per-pixel noise texture.
+// Pass SAND_TOP normally; during animation pass the wave front to skip covered rows.
+static void draw_sand(GContext *ctx, GRect bounds, int start_y) {
+  for (int y = start_y; y < bounds.size.h; y++) {
+    int depth = y - SAND_TOP;
     for (int x = 0; x < bounds.size.w; x++) {
-      // Beach gets slightly darker closer to the water (wet sand)
-      int depth = y - SAND_TOP;
+      GColor c;
       if (depth < 6) {
-        graphics_context_set_stroke_color(ctx, s_is_night ? COL_NSAND_DARK : COL_SAND_DARK);
+        c = s_is_night ? COL_NSAND_DARK : COL_SAND_DARK;
       } else {
-        graphics_context_set_stroke_color(ctx, sand_colour(x, y));
+        uint8_t n = s_noise[(x + y * 7) % 144] & 0x1F;
+        if (s_is_night) {
+          c = (n < 8) ? COL_NSAND_DARK : (n < 22) ? COL_NSAND_MID : COL_NSAND_LIGHT;
+        } else {
+          c = (n < 8) ? COL_SAND_DARK  : (n < 22) ? COL_SAND_MID  : COL_SAND_LIGHT;
+        }
       }
+      graphics_context_set_stroke_color(ctx, c);
       graphics_draw_pixel(ctx, GPoint(x, y));
     }
   }
@@ -269,16 +276,17 @@ static void draw_time_string(GContext *ctx, const char *time_str, int scale, GRe
 }
 
 // ── Wave animation ────────────────────────────────────────────────────────────
+static int wave_front_y(int frame) {
+  int wave_travel = WAVE_MAX_Y - SAND_TOP;
+  int y = SAND_TOP + (frame * (wave_travel + 20)) / (WAVE_FRAMES - 1) - 10;
+  return (y > WAVE_MAX_Y) ? WAVE_MAX_Y : (y < SAND_TOP ? SAND_TOP : y);
+}
 // Wave sweeps top→down from the horizon toward the viewer.
 // frame 0: front just above SAND_TOP; frame WAVE_FRAMES-1: front past bottom.
 static void draw_wave_frame(GContext *ctx, int frame, GRect bounds) {
   int W = bounds.size.w;
   int H = bounds.size.h;
-  int wave_travel = WAVE_MAX_Y - SAND_TOP;
-
-  // Wave-front y: sweeps from just above SAND_TOP down to WAVE_MAX_Y
-  int wave_y = SAND_TOP + (frame * (wave_travel + 20)) / (WAVE_FRAMES - 1) - 10;
-  if (wave_y > WAVE_MAX_Y) wave_y = WAVE_MAX_Y;
+  int wave_y = wave_front_y(frame);
 
   // Fill water from SAND_TOP down to wave_y (horizontal lines = fast)
   for (int y = SAND_TOP; y < wave_y && y <= WAVE_MAX_Y; y++) {
@@ -293,7 +301,7 @@ static void draw_wave_frame(GContext *ctx, int frame, GRect bounds) {
   // Foam crest: horizontal band at wave_y with gentle horizontal ripple
   if (wave_y >= SAND_TOP && wave_y <= WAVE_MAX_Y) {
     for (int x = 0; x < W; x++) {
-      int ripple = (int)(2.0f * sinf((float)x / 9.0f));
+      int ripple = isin(x, 56, 2);  // period≈56px, amplitude=2px
       int foam_y = wave_y + ripple;
       if (foam_y >= SAND_TOP && foam_y <= WAVE_MAX_Y) {
         graphics_context_set_stroke_color(ctx, COL_FOAM);
@@ -315,27 +323,29 @@ static void canvas_update_proc(Layer *layer, GContext *ctx) {
   draw_horizon_water(ctx, bounds);
 
   if (s_wave_frame < 0) {
-    // ── Idle: sand + current time fully visible ──
-    draw_sand(ctx, bounds);
+    // ── Idle: full sand + current time ──
+    draw_sand(ctx, bounds, SAND_TOP);
     draw_time_string(ctx, s_time_buf, DIGIT_SCALE, bounds, bounds.size.h);
 
   } else if (s_wave_appear) {
     // ── Phase 3: wave gone, new time grows in row by row ──
-    draw_sand(ctx, bounds);
+    draw_sand(ctx, bounds, SAND_TOP);
     int digit_h = 7 * DIGIT_SCALE;
     int clip_y = TIME_Y + (s_wave_frame * (digit_h + 4)) / APPEAR_FRAMES;
     draw_time_string(ctx, s_time_buf, DIGIT_SCALE, bounds, clip_y);
 
   } else if (!s_wave_reveal) {
-    // ── Phase 1: wave sweeps down over old time ──
-    draw_sand(ctx, bounds);
+    // ── Phase 1: wave sweeps down — only draw sand below the wave front ──
+    int wy = wave_front_y(s_wave_frame);
+    draw_sand(ctx, bounds, wy);
     draw_time_string(ctx, s_time_buf, DIGIT_SCALE, bounds, bounds.size.h);
     draw_wave_frame(ctx, s_wave_frame, bounds);
 
   } else {
-    // ── Phase 2: wave recedes upward, clean sand (no time yet) ──
-    draw_sand(ctx, bounds);
+    // ── Phase 2: wave recedes — only draw sand below the receding front ──
     int recede_frame = WAVE_FRAMES - 1 - s_wave_frame;
+    int wy = wave_front_y(recede_frame);
+    draw_sand(ctx, bounds, wy);
     draw_wave_frame(ctx, recede_frame, bounds);
   }
 }
@@ -372,12 +382,15 @@ static void wave_timer_callback(void *context) {
 
 // ── Time tick handler ─────────────────────────────────────────────────────────
 static void update_night_mode(int hour) {
-  s_is_night = true;//(hour >= 20 || hour < 6);
+  s_is_night = (hour >= 20 || hour < 6);
 }
 
 static void tick_handler(struct tm *tick_time, TimeUnits units_changed) {
   update_night_mode(tick_time->tm_hour);
   clock_copy_time_string(s_new_time, sizeof(s_new_time));
+
+  // Skip animation if the displayed time hasn't changed
+  if (strncmp(s_time_buf, s_new_time, sizeof(s_time_buf)) == 0) return;
 
   // Cancel any running animation and restart
   if (s_wave_timer) {
