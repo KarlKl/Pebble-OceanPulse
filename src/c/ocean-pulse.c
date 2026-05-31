@@ -205,12 +205,26 @@ static void draw_sand(GContext *ctx, GRect bounds, int start_y) {
 
 // Draw a thin horizon water band
 static void draw_horizon_water(GContext *ctx, GRect bounds) {
-  for (int y = HORIZON_Y; y < SAND_TOP; y++) {
-    GColor c = s_is_night
-      ? ((y < HORIZON_Y + 4) ? COL_NWATER_MID  : COL_NWATER_DARK)
-      : ((y < HORIZON_Y + 4) ? COL_WATER_MID   : COL_WATER_DARK);
-    graphics_context_set_stroke_color(ctx, c);
-    graphics_draw_line(ctx, GPoint(0, y), GPoint(bounds.size.w - 1, y));
+  int max_depth = SAND_TOP - HORIZON_Y;
+  for (int x = 0; x < bounds.size.w; x++) {
+    // A two-frequency ripple keeps the distant shoreline organic but subtle.
+    int crest_y = HORIZON_Y + isin(x, 72, 2) + isin(x + 11, 28, 1);
+    if (crest_y < HORIZON_Y - 2) crest_y = HORIZON_Y - 2;
+    if (crest_y > HORIZON_Y + 2) crest_y = HORIZON_Y + 2;
+
+    for (int y = crest_y; y < SAND_TOP; y++) {
+      int depth = y - crest_y;
+      GColor c;
+      if (s_is_night) {
+        c = (depth == 0) ? COL_NWATER_LIGHT :
+            (depth < max_depth - 2) ? COL_NWATER_MID : COL_NWATER_DARK;
+      } else {
+        c = (depth == 0) ? COL_WATER_LIGHT :
+            (depth < max_depth - 2) ? COL_WATER_MID : COL_WATER_DARK;
+      }
+      graphics_context_set_stroke_color(ctx, c);
+      graphics_draw_pixel(ctx, GPoint(x, y));
+    }
   }
 }
 
@@ -281,6 +295,17 @@ static int wave_front_y(int frame) {
   int y = SAND_TOP + (frame * (wave_travel + 20)) / (WAVE_FRAMES - 1) - 10;
   return (y > WAVE_MAX_Y) ? WAVE_MAX_Y : (y < SAND_TOP ? SAND_TOP : y);
 }
+
+// Per-column wave crest profile for a more organic rolling shoreline.
+static int wave_surface_y(int base_y, int x, int frame) {
+  int roll = isin(x + frame * 3, 44, 3);
+  int chop = isin(x * 2 + frame * 5, 26, 1);
+  int y = base_y + roll + chop;
+  if (y < SAND_TOP) y = SAND_TOP;
+  if (y > WAVE_MAX_Y) y = WAVE_MAX_Y;
+  return y;
+}
+
 // Wave sweeps top→down from the horizon toward the viewer.
 // frame 0: front just above SAND_TOP; frame WAVE_FRAMES-1: front past bottom.
 static void draw_wave_frame(GContext *ctx, int frame, GRect bounds) {
@@ -288,28 +313,37 @@ static void draw_wave_frame(GContext *ctx, int frame, GRect bounds) {
   int H = bounds.size.h;
   int wave_y = wave_front_y(frame);
 
-  // Fill water from SAND_TOP down to wave_y (horizontal lines = fast)
-  for (int y = SAND_TOP; y < wave_y && y <= WAVE_MAX_Y; y++) {
-    int depth = y - SAND_TOP;
-    GColor wc = s_is_night
-      ? ((depth < 5)  ? COL_NWATER_LIGHT : (depth < 18) ? COL_NWATER_MID : COL_NWATER_DARK)
-      : ((depth < 5)  ? COL_WATER_LIGHT  : (depth < 18) ? COL_WATER_MID  : COL_WATER_DARK);
-    graphics_context_set_stroke_color(ctx, wc);
-    graphics_draw_line(ctx, GPoint(0, y), GPoint(W - 1, y));
-  }
+  // Fill water up to a rolling crest per column, then draw foam/shadow details.
+  for (int x = 0; x < W; x++) {
+    int crest_y = wave_surface_y(wave_y, x, frame);
 
-  // Foam crest: horizontal band at wave_y with gentle horizontal ripple
-  if (wave_y >= SAND_TOP && wave_y <= WAVE_MAX_Y) {
-    for (int x = 0; x < W; x++) {
-      int ripple = isin(x, 56, 2);  // period≈56px, amplitude=2px
-      int foam_y = wave_y + ripple;
-      if (foam_y >= SAND_TOP && foam_y <= WAVE_MAX_Y) {
-        graphics_context_set_stroke_color(ctx, COL_FOAM);
-        graphics_draw_pixel(ctx, GPoint(x, foam_y));
-        if (foam_y + 1 < H) {
-          graphics_context_set_stroke_color(ctx, COL_WATER_LIGHT);
-          graphics_draw_pixel(ctx, GPoint(x, foam_y + 1));
-        }
+    for (int y = SAND_TOP; y < crest_y; y++) {
+      int depth = y - SAND_TOP;
+      int to_crest = crest_y - y;
+      GColor wc;
+      if (s_is_night) {
+        wc = (to_crest <= 2) ? COL_NWATER_LIGHT
+                             : ((depth < 16) ? COL_NWATER_MID : COL_NWATER_DARK);
+      } else {
+        wc = (to_crest <= 2) ? COL_WATER_LIGHT
+                             : ((depth < 16) ? COL_WATER_MID : COL_WATER_DARK);
+      }
+      graphics_context_set_stroke_color(ctx, wc);
+      graphics_draw_pixel(ctx, GPoint(x, y));
+    }
+
+    if (crest_y >= SAND_TOP && crest_y <= WAVE_MAX_Y) {
+      graphics_context_set_stroke_color(ctx, COL_FOAM);
+      graphics_draw_pixel(ctx, GPoint(x, crest_y));
+
+      if (crest_y + 1 < H) {
+        graphics_context_set_stroke_color(ctx, s_is_night ? COL_NWATER_LIGHT : COL_WATER_LIGHT);
+        graphics_draw_pixel(ctx, GPoint(x, crest_y + 1));
+      }
+
+      if (crest_y + 2 < H && ((x + frame) % 4 == 0)) {
+        graphics_context_set_stroke_color(ctx, s_is_night ? COL_NWATER_MID : COL_WATER_MID);
+        graphics_draw_pixel(ctx, GPoint(x, crest_y + 2));
       }
     }
   }
@@ -337,7 +371,9 @@ static void canvas_update_proc(Layer *layer, GContext *ctx) {
   } else if (!s_wave_reveal) {
     // ── Phase 1: wave sweeps down — only draw sand below the wave front ──
     int wy = wave_front_y(s_wave_frame);
-    draw_sand(ctx, bounds, wy);
+    int sand_start = wy - 4;
+    if (sand_start < SAND_TOP) sand_start = SAND_TOP;
+    draw_sand(ctx, bounds, sand_start);
     draw_time_string(ctx, s_time_buf, DIGIT_SCALE, bounds, bounds.size.h);
     draw_wave_frame(ctx, s_wave_frame, bounds);
 
@@ -345,7 +381,9 @@ static void canvas_update_proc(Layer *layer, GContext *ctx) {
     // ── Phase 2: wave recedes — only draw sand below the receding front ──
     int recede_frame = WAVE_FRAMES - 1 - s_wave_frame;
     int wy = wave_front_y(recede_frame);
-    draw_sand(ctx, bounds, wy);
+    int sand_start = wy - 4;
+    if (sand_start < SAND_TOP) sand_start = SAND_TOP;
+    draw_sand(ctx, bounds, sand_start);
     draw_wave_frame(ctx, recede_frame, bounds);
   }
 }
